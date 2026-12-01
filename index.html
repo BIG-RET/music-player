@@ -539,7 +539,13 @@
     var PLAY_PATH = "M8 5v14l11-7L8 5z";
 
     var app = document.getElementById("app");
-    var audio = document.getElementById("audio");
+    /* Two players: plainEl is never routed through Web Audio, so it keeps playing in the
+       background / on the lock screen. boostEl (created only when the volume slider leaves
+       100%) is routed through Web Audio for the 0-200% boost and is used only while the
+       app is visible and the AudioContext is running. `audio` is whichever is in charge. */
+    var plainEl = document.getElementById("audio");
+    var audio = plainEl;
+    var boostEl = null;
     var titleEl = document.getElementById("title");
     var artistEl = document.getElementById("artist");
     var curEl = document.getElementById("cur");
@@ -604,38 +610,81 @@
     }
 
     function applyVolume() {
-      var gain = volumeGain();
-      if (usingGainPath && gainNode) {
-        try { gainNode.gain.value = gain; } catch (e) { /* ignore */ }
-        try { audio.volume = 1; } catch (e) { /* iOS may throw / ignore */ }
-      } else {
-        /* Fallback only when not using the gain path — do not double-apply. */
-        try { audio.volume = Math.max(0, Math.min(1, gain)); } catch (e) { /* ignore */ }
+      if (gainNode) {
+        try { gainNode.gain.value = volumeGain(); } catch (e) { /* ignore */ }
+      }
+      /* Plain element: mute works everywhere; volume works on desktop, iOS ignores it (full volume). */
+      try { plainEl.muted = muted; } catch (e) { /* ignore */ }
+      try { plainEl.volume = Math.max(0, Math.min(1, volumePercent / 100)); } catch (e) { /* ignore */ }
+      if (boostEl) {
+        try { boostEl.muted = false; boostEl.volume = 1; } catch (e) { /* ignore */ }
       }
       updateVolumeUI();
       saveVol();
+      chooseOutput();
     }
+
+    function ctxRunning() { return !!audioCtx && audioCtx.state === "running"; }
+    function pageHidden() { return document.visibilityState === "hidden"; }
 
     function resumeAudioContext() {
-      if (audioCtx && audioCtx.state === "suspended") {
-        return audioCtx.resume().catch(function () {});
+      if (audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed") {
+        return audioCtx.resume().then(chooseOutput, function () {});
       }
     }
 
+    /* Which element should play right now. Web Audio is only used in the foreground. */
+    function pickOutput() {
+      if (boostEl && !muted && volumePercent !== 100 && !pageHidden() && ctxRunning()) return boostEl;
+      return plainEl;
+    }
+
+    function seekWhenReady(el, t) {
+      if (!(t > 0)) return;
+      if (el.readyState >= 1) {
+        try { el.currentTime = t; } catch (e) { /* ignore */ }
+        return;
+      }
+      el.addEventListener("loadedmetadata", function once() {
+        el.removeEventListener("loadedmetadata", once);
+        try { el.currentTime = t; } catch (e) { /* ignore */ }
+      });
+    }
+
+    /* Hand playback from the current element to `target`, keeping the song and position. */
+    function switchOutput(target) {
+      if (!target || target === audio) return;
+      var from = audio;
+      var src = from.getAttribute("src") ? from.src : "";
+      var t = from.currentTime || 0;
+      var wasPlaying = !from.paused && !from.ended;
+      audio = target;
+      try { from.pause(); } catch (e) { /* ignore */ }
+      if (!src) return;
+      if (target.src !== src) target.src = src;
+      seekWhenReady(target, t);
+      if (wasPlaying) {
+        var p = target.play();
+        if (p && p.catch) p.catch(function () { setPlayIcon(false); });
+      }
+    }
+
+    function chooseOutput() { switchOutput(pickOutput()); }
+
+    /* Create the Web Audio boost path on a second element. Call from a user gesture. */
     function ensureAudioGraph() {
-      if (usingGainPath) {
-        resumeAudioContext();
-        return true;
-      }
-      if (audioCtx) return false;
+      if (boostEl) { resumeAudioContext(); return true; }
       var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) {
-        applyVolume();
-        return false;
-      }
+      if (!AC) return false;
+      var el = null;
       try {
+        el = document.createElement("audio");
+        el.setAttribute("playsinline", "");
+        el.setAttribute("webkit-playsinline", "");
+        el.preload = "auto";
+        document.body.appendChild(el);
         audioCtx = new AC();
-        mediaSource = audioCtx.createMediaElementSource(audio);
+        mediaSource = audioCtx.createMediaElementSource(el);
         gainNode = audioCtx.createGain();
         compressor = audioCtx.createDynamicsCompressor();
         compressor.threshold.value = -1;
@@ -647,38 +696,52 @@
         mediaSource.connect(gainNode);
         gainNode.connect(compressor);
         compressor.connect(audioCtx.destination);
+        audioCtx.onstatechange = chooseOutput;
+        bindMediaEvents(el);
+        boostEl = el;
         usingGainPath = true;
-        applyVolume();
+        try { el.load(); } catch (e) { /* unlocks this element inside the gesture */ }
         resumeAudioContext();
         return true;
       } catch (e) {
-        /* If the source node was already created, the element is rerouted — try a minimal graph. */
-        if (audioCtx && mediaSource && !usingGainPath) {
-          try {
-            if (!gainNode) gainNode = audioCtx.createGain();
-            gainNode.gain.value = volumeGain();
-            mediaSource.connect(gainNode);
-            gainNode.connect(audioCtx.destination);
-            usingGainPath = true;
-            applyVolume();
-            resumeAudioContext();
-            return true;
-          } catch (e2) {
-            try { mediaSource.connect(audioCtx.destination); } catch (e3) { /* give up */ }
-          }
-        }
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+        if (audioCtx) { try { audioCtx.close(); } catch (e2) { /* ignore */ } }
+        audioCtx = null; mediaSource = null; gainNode = null; compressor = null;
+        boostEl = null;
         usingGainPath = false;
-        applyVolume();
         return false;
       }
     }
 
+    /* iOS only lets an element start playing outside a tap once it has been touched in one.
+       On every tap, quietly unlock the element that is NOT playing so a later background
+       hand-off (or return to the boost path) is allowed. Also resume the AudioContext. */
+    var unlocked = typeof WeakSet === "function" ? new WeakSet() : null;
+    function onUserGesture() {
+      [plainEl, boostEl].forEach(function (el) {
+        if (!el || el === audio || !unlocked || unlocked.has(el)) return;
+        unlocked.add(el);
+        try { el.load(); } catch (e) { /* ignore */ }
+      });
+      if (!boostEl && !muted && volumePercent !== 100) ensureAudioGraph();
+      resumeAudioContext();
+    }
+    ["touchend", "pointerup", "click", "keydown"].forEach(function (type) {
+      document.addEventListener(type, onUserGesture, true);
+    });
+
+    /* Safari 16.4+: declare this as a media playback app (keeps audio going when locked). */
+    try {
+      if (navigator.audioSession) navigator.audioSession.type = "playback";
+    } catch (e) { /* ignore */ }
+
     window.__krackshotVolume = {
       getGain: function () { return gainNode ? gainNode.gain.value : null; },
-      usingGain: function () { return usingGainPath; },
+      usingGain: function () { return audio === boostEl; },
       contextState: function () { return audioCtx ? audioCtx.state : null; },
       isMuted: function () { return muted; },
-      volumePercent: function () { return volumePercent; }
+      volumePercent: function () { return volumePercent; },
+      output: function () { return audio === plainEl ? "plain" : "boost"; }
     };
 
     /* ---- PWA manifest (Blob URL). iOS largely ignores this and uses the apple meta tags above. ---- */
@@ -1163,8 +1226,12 @@
       else if (wasCurrent) {
         if (!playlist.length) {
           currentIndex = -1;
-          audio.removeAttribute("src");
-          audio.load();
+          [plainEl, boostEl].forEach(function (el) {
+            if (!el) return;
+            el.pause();
+            el.removeAttribute("src");
+            el.load();
+          });
         } else {
           currentIndex = Math.min(i, playlist.length - 1);
           await loadTrack(currentIndex, { autoplay: wasPlaying });
@@ -1215,33 +1282,40 @@
       return -1;
     }
 
-    async function loadTrack(index, opts) {
+    /* Synchronous up to play(): iOS allows the next song to start from the 'ended'
+       event in the background only if play() is called right away, with no awaits. */
+    function loadTrack(index, opts) {
       opts = opts || {};
-      if (index < 0 || index >= playlist.length) return;
+      if (index < 0 || index >= playlist.length) return Promise.resolve();
       var t = playlist[index];
       currentIndex = index;
+      if (t.unavailable || !objectUrls.has(t.id)) {
+        saveMeta();
+        renderList();
+        updateNowPlaying();
+        showBanner("That song is not available on this device anymore. Add the file again.", null, true);
+        setPlayIcon(false);
+        return Promise.resolve();
+      }
+      var target = pickOutput();
+      if (target !== audio) {
+        var old = audio;
+        audio = target;
+        try { old.pause(); } catch (e) { /* ignore */ }
+      }
+      audio.src = objectUrls.get(t.id);
+      var p = null;
+      if (opts.autoplay) {
+        try { p = audio.play(); } catch (e) { p = null; }
+      } else {
+        audio.load();
+      }
       saveMeta();
       renderList();
       updateNowPlaying();
-      if (t.unavailable || !objectUrls.has(t.id)) {
-        showBanner("That song is not available on this device anymore. Add the file again.", null, true);
-        setPlayIcon(false);
-        return;
-      }
-      audio.src = objectUrls.get(t.id);
-      audio.load();
       updateMediaSession();
-      if (opts.autoplay) {
-        try {
-          ensureAudioGraph();
-          await Promise.resolve(resumeAudioContext());
-          await audio.play();
-        } catch (e) {
-          setPlayIcon(false);
-        }
-      } else {
-        setPlayIcon(false);
-      }
+      if (!opts.autoplay) { setPlayIcon(false); return Promise.resolve(); }
+      return Promise.resolve(p).catch(function () { setPlayIcon(false); });
     }
 
     async function togglePlay() {
@@ -1255,9 +1329,9 @@
         return;
       }
       if (audio.paused) {
+        resumeAudioContext();
+        chooseOutput();
         try {
-          ensureAudioGraph();
-          await Promise.resolve(resumeAudioContext());
           await audio.play();
         } catch (e) { showBanner("Playback was blocked. Tap play again.", null, true); }
       } else {
@@ -1277,51 +1351,64 @@
       if (i >= 0) loadTrack(i, { autoplay: play });
     }
 
-    audio.addEventListener("play", function () {
-      resumeAudioContext();
-      setPlayIcon(true);
-      updateMediaSession();
-    });
     document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState === "visible") resumeAudioContext();
+      if (pageHidden()) chooseOutput();          /* hand off to the plain element before iOS suspends Web Audio */
+      else { resumeAudioContext(); chooseOutput(); }
     });
-    window.addEventListener("pageshow", function () { resumeAudioContext(); });
+    window.addEventListener("pagehide", function () { if (boostEl && audio === boostEl) switchOutput(plainEl); });
+    window.addEventListener("pageshow", function () { resumeAudioContext(); chooseOutput(); });
 
     volEl.addEventListener("pointerdown", function () { ensureAudioGraph(); });
     volEl.addEventListener("input", function () {
-      ensureAudioGraph();
       volumePercent = Math.max(0, Math.min(200, Number(volEl.value) || 0));
       if (muted) muted = false;
+      if (volumePercent !== 100) ensureAudioGraph();
       applyVolume();
     });
     muteBtn.addEventListener("click", function () {
-      ensureAudioGraph();
       muted = !muted;
       applyVolume();
     });
-    audio.addEventListener("pause", function () { setPlayIcon(false); updateMediaSession(); });
-    audio.addEventListener("timeupdate", updateScrub);
-    audio.addEventListener("loadedmetadata", function () {
-      var t = playlist[currentIndex];
-      if (t && Number.isFinite(audio.duration) && audio.duration > 0) {
-        t.duration = audio.duration;
-        saveMeta();
+
+    /* Media element events, bound to both players; only the one in charge counts. */
+    function bindMediaEvents(el) {
+      el.addEventListener("play", function () { if (unlocked) unlocked.add(el); });
+      function on(type, fn) {
+        el.addEventListener(type, function (e) { if (el === audio) fn(e); });
       }
-      updateNowPlaying();
-      updateScrub();
-      renderList();
-    });
-    audio.addEventListener("ended", function () {
-      var i = nextAvailable(currentIndex, 1, false);
-      if (i < 0) i = nextAvailable(-1, 1, true);
-      if (i >= 0 && i !== currentIndex) loadTrack(i, { autoplay: true });
-      else setPlayIcon(false);
-    });
-    audio.addEventListener("error", function () {
-      var t = playlist[currentIndex];
-      if (t) showBanner("Could not play “" + (t.title || "this track") + "”. Skipping ahead.", null, true);
-      setTimeout(function () { goRel(1, true); }, 400);
-    });
+      on("play", function () {
+        setPlayIcon(true);
+        updateMediaSession();
+      });
+      on("pause", function () { setPlayIcon(false); updateMediaSession(); });
+      on("timeupdate", function () { updateScrub(); updatePositionState(false); });
+      on("loadedmetadata", function () {
+        var t = playlist[currentIndex];
+        if (t && Number.isFinite(audio.duration) && audio.duration > 0) {
+          t.duration = audio.duration;
+          saveMeta();
+        }
+        updateNowPlaying();
+        updateScrub();
+        renderList();
+        updatePositionState(true);
+      });
+      on("ended", function () {
+        var i = nextAvailable(currentIndex, 1, false);
+        if (i < 0) i = nextAvailable(-1, 1, true);
+        if (i >= 0 && i !== currentIndex) loadTrack(i, { autoplay: true });
+        else if (i === currentIndex && i >= 0) { audio.currentTime = 0; audio.play().catch(function () { setPlayIcon(false); }); }
+        else setPlayIcon(false);
+      });
+      on("error", function () {
+        if (!audio.getAttribute("src")) return;
+        var t = playlist[currentIndex];
+        if (t) showBanner("Could not play “" + (t.title || "this track") + "”. Skipping ahead.", null, true);
+        if (pageHidden()) goRel(1, true);
+        else setTimeout(function () { goRel(1, true); }, 400);
+      });
+    }
+    bindMediaEvents(plainEl);
 
     scrub.addEventListener("pointerdown", function () { scrubbing = true; });
     scrub.addEventListener("input", function () {
@@ -1375,20 +1462,45 @@
       } catch (e) { /* some browsers reject data-URI artwork */ }
     }
 
+    var lastPosUpdate = 0;
+    function updatePositionState(force) {
+      if (!("mediaSession" in navigator) || !navigator.mediaSession.setPositionState) return;
+      var now = Date.now();
+      if (!force && now - lastPosUpdate < 5000) return;
+      lastPosUpdate = now;
+      var d = audio.duration;
+      if (!Number.isFinite(d) || d <= 0) return;
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: d,
+          playbackRate: audio.playbackRate || 1,
+          position: Math.max(0, Math.min(d, audio.currentTime || 0))
+        });
+      } catch (e) { /* ignore */ }
+    }
+
     function setupMediaSession() {
       if (!("mediaSession" in navigator)) return;
       var ms = navigator.mediaSession;
-      try {
-        ms.setActionHandler("play", function () { togglePlay(); });
-        ms.setActionHandler("pause", function () { audio.pause(); });
-        ms.setActionHandler("previoustrack", function () { goRel(-1, true); });
-        ms.setActionHandler("nexttrack", function () { goRel(1, true); });
-        ms.setActionHandler("seekbackward", function (d) { skip(-(d && d.seekOffset) || -SKIP); });
-        ms.setActionHandler("seekforward", function (d) { skip((d && d.seekOffset) || SKIP); });
-        ms.setActionHandler("seekto", function (d) {
-          if (d && Number.isFinite(d.seekTime)) audio.currentTime = d.seekTime;
-        });
-      } catch (e) { /* handler not supported */ }
+      function handler(action, fn) {
+        try { ms.setActionHandler(action, fn); } catch (e) { /* action not supported */ }
+      }
+      handler("play", function () { if (audio.paused) togglePlay(); });
+      handler("pause", function () { audio.pause(); });
+      handler("previoustrack", function () {
+        if (audio.currentTime > 3 && currentIndex >= 0) { audio.currentTime = 0; updatePositionState(true); return; }
+        goRel(-1, true);
+      });
+      handler("nexttrack", function () { goRel(1, true); });
+      handler("seekbackward", function (d) { skip(-((d && d.seekOffset) || SKIP)); updatePositionState(true); });
+      handler("seekforward", function (d) { skip((d && d.seekOffset) || SKIP); updatePositionState(true); });
+      handler("seekto", function (d) {
+        if (!d || !Number.isFinite(d.seekTime)) return;
+        if (d.fastSeek && typeof audio.fastSeek === "function") audio.fastSeek(d.seekTime);
+        else audio.currentTime = d.seekTime;
+        updateScrub();
+        updatePositionState(true);
+      });
     }
 
     /* ---- Adding songs ---- */
